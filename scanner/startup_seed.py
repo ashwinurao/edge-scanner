@@ -16,6 +16,8 @@ from typing import Optional
 
 import pandas as pd
 
+from scanner.overnight import before_premarket
+
 log = logging.getLogger(__name__)
 
 _OHLCV = ("open", "high", "low", "close", "volume")
@@ -60,6 +62,8 @@ def replay_today(scanner, today_bars: dict[str, pd.DataFrame], spy_by_ts: dict,
         state.begin_seed()
         try:
             for bar in bar_dicts(sym, sym_bars):
+                if before_premarket(bar["timestamp"]):
+                    continue        # overnight bars, as live drops them (scanner/overnight.py)
                 state.on_bar(bar, spy_by_ts.get(bar["timestamp"]))
                 # The candle rings too, in the same order as live. They hold the
                 # day's high and low, the opening-range candle and today's candles
