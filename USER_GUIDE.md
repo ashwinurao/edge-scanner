@@ -195,6 +195,9 @@ of daily history; extra flags are passed through, for example `./start_scanner.s
    strength vs SPY). No setup sees the replayed bars, so nothing from before the start alerts. The
    replay takes seconds even late in the day: the 5-minute relative strength is worked out once per
    symbol at its end, not on every replayed bar (`scanner/startup_seed.py`).
+   The scanner's day starts at 04:00 ET. From 2026-12-06 exchanges also trade overnight
+   (21:00-04:00 ET), and bars from before 04:00 are left out of the premarket levels, the
+   candles and the triggers, live and in the replay (`scanner/overnight.py`).
 6. **Live stream**: opens **one** Alpaca market-data WebSocket and starts scanning 1-minute bars.
 
 When it is live, open **http://localhost:7777** in a browser (it redirects to the dashboard at `/v2/`).

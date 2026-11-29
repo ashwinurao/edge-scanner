@@ -24,6 +24,7 @@ from scanner.indicators.ema_sma import ema, ema_update, sma
 from scanner.indicators.rvol import build_volume_profile, compute_rvol
 from scanner.indicators.rrs import D1_LENGTH, M5_LENGTH, rrs as compute_rrs, rrs_raw as compute_rrs_raw
 from scanner.indicators.vwap import vwap_update
+from scanner.overnight import PREMARKET_START_MIN
 
 log = logging.getLogger(__name__)
 
@@ -281,6 +282,10 @@ class SymbolState:
         # Both the live stream and the startup seeding replay deliver premarket
         # bars into this method, so this is the single place to gate them.
         et_min = _et_minutes(bar["timestamp"])
+        if et_min < PREMARKET_START_MIN:
+            # Overnight session (before 04:00 ET, from 2026-12-06): not premarket
+            # (scanner/overnight.py).
+            return
         if et_min < _RTH_OPEN_MIN:
             self._pm_high = high if self._pm_high is None else max(self._pm_high, high)
             self._pm_low  = low  if self._pm_low  is None else min(self._pm_low,  low)

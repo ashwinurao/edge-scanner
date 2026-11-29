@@ -26,7 +26,7 @@ from scanner.conditions import ConditionCtx
 from scanner.market import MarketRegime, classify_market
 from scanner.profiles import BarProfileCache, ProfileResult, profile_stats
 from scanner.recent_activity import RecentActivity, describe_check
-from scanner import spy_rv
+from scanner import overnight, spy_rv
 from scanner.state import SymbolState
 from scanner.timing import bar_timer, perf_counter_ns
 from scanner.trigger_catalog import SymbolSeries
@@ -407,6 +407,11 @@ class LiveScanner:
             bar: dict with keys symbol, timestamp, open, high, low, close, volume
         """
         symbol: str = bar.get("symbol", "")
+        # Overnight-session bars (before 04:00 ET, from 2026-12-06) are not part of the
+        # scanner's day: dropped before the day roll, so the roll still comes at 04:00
+        # (scanner/overnight.py).
+        if overnight.before_premarket(bar["timestamp"]):
+            return
         if not self._roll_session_if_new_day(bar):
             return
         self.last_bar_wall = time.time()
