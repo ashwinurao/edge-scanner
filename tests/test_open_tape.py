@@ -407,7 +407,7 @@ def test_the_route_serves_the_tape_from_memory_with_no_store(monkeypatch, tmp_pa
     assert answers[0].headers["cache-control"] == "no-store"
     body = answers[-1].json()
     assert set(body) == {"v", "seq", "now", "day", "tickers", "reference", "state", "snapshot", "bars",
-                         "poll_seconds"}
+                         "poll_seconds", "so_far", "so_far_error"}
     assert body["day"] == DAY and body["snapshot"]["t1"] == _utc(f"{DAY} 09:31:00.100")
     assert feed.calls == 0, "the route asked Alpaca"
 

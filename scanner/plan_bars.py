@@ -12,6 +12,10 @@ What it serves, for at most MAX_TICKERS names (`?tickers=AAA,BBB`):
   A1 charts show (Ash, 2026-11-18 14:07:45 UTC: "the chart view is fixed 8:30 - 11:00am ET");
 - the minute that is still forming, marked `forming: true`, so the last candle moves between
   minutes: Alpaca's own bar for it when the bars answer has one, widened by the latest trade.
+  Alpaca's bars leave out the forming minute (checked live 2026-12-02), so otherwise the forming
+  bar is only the latest trade. The 09:30 minute starts from the open tape's range so far instead
+  (the opening recorder's trade prints, scanner/first_minute_range.py), so its high and low are
+  the real ones while it forms.
 
 How it reads Alpaca: REST only, through the scanner's own Alpaca data client, never a websocket
 (CONTRIBUTING.md "One market-data connection"; on the server ALPACA_STREAM=0). Only when a request
@@ -102,8 +106,14 @@ def parse_bars(df: Any, day: date) -> dict[str, list[dict]]:
     return out
 
 
-def with_forming(bars: list[dict], trade: Optional[tuple], now: datetime) -> list[dict]:
+def with_forming(bars: list[dict], trade: Optional[tuple], now: datetime,
+                 so_far: Optional[Mapping] = None) -> list[dict]:
     """`bars` with the forming minute marked, and moved by the latest trade.
+
+    `so_far` is the ticker's first minute so far from its trade prints (the open tape's, built by
+    scanner/first_minute_range.py: {o, h, l, c, ...}). Alpaca's bars leave out the forming minute
+    (checked live 2026-12-02), so without it the forming 09:30 bar is only the latest trade. While
+    09:30 forms, the bar starts from `so_far` and the latest trade widens it as below.
 
     The minute that holds `now` is forming. Alpaca's bar for it, when the bars answer has one, is
     widened to the trade's price and closes there. Without one, a trade inside that minute starts
@@ -113,6 +123,18 @@ def with_forming(bars: list[dict], trade: Optional[tuple], now: datetime) -> lis
     minute = now.astimezone(timezone.utc).replace(second=0, microsecond=0)
     t0 = int(minute.timestamp())
     last = out[-1] if out else None
+    sf = so_far if isinstance(so_far, Mapping) else None
+    if (sf is not None and minute.astimezone(_ET).time() == time(9, 30)
+            and all(_num(sf.get(k)) is not None for k in ("o", "h", "l", "c")) and 0 < sf["l"] <= sf["h"]):
+        bar = {"t": t0, "open": float(sf["o"]), "high": float(sf["h"]), "low": float(sf["l"]),
+               "close": float(sf["c"]), "volume": 0.0, "forming": True}
+        if last is not None and last["t"] == t0:
+            bar = {**last, "high": max(last["high"], bar["high"]), "low": min(last["low"], bar["low"]),
+                   "forming": True}
+            out[-1] = bar
+        else:
+            out.append(bar)
+        last = bar
     if last is not None and last["t"] == t0:
         last["forming"] = True
     price, at = (trade or (None, None))
@@ -135,8 +157,10 @@ class PlanBars:
 
     def __init__(self, bars: Optional[BarsFetch], trades: Optional[TradesFetch],
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-                 mono: Callable[[], float] = _time.monotonic) -> None:
+                 mono: Callable[[], float] = _time.monotonic,
+                 so_far: Optional[Callable[[datetime], Mapping[str, Mapping]]] = None) -> None:
         self._bars, self._trades, self._clock, self._mono = bars, trades, clock, mono
+        self._so_far = so_far
         self._lock = threading.Lock()           # the cache only; never held across a request
         self._busy = False
         self._cache: dict[tuple, dict] = {}     # tickers -> {"body", "ok_mono", "tried_mono", "fails"}
@@ -198,9 +222,15 @@ class PlanBars:
                     trades = self._trades(list(names)) or {}
                 except Exception as exc:          # the bars still show; the forming minute waits
                     log.warning("plan_bars: latest trades failed: %r", exc)
+            ranges: Mapping[str, Mapping] = {}
+            if self._so_far is not None:
+                try:
+                    ranges = self._so_far(now) or {}
+                except Exception as exc:          # the forming minute falls back to the latest trade
+                    log.warning("plan_bars: the first minute so far could not be read: %r", exc)
             body = {"v": VERSION, "at": now.astimezone(timezone.utc).isoformat(), "age_s": 0.0,
                     "ttl_s": LIVE_TTL_S, "error": "",
-                    "bars": {t: with_forming(got.get(t, []), trades.get(t), now) for t in names}}
+                    "bars": {t: with_forming(got.get(t, []), trades.get(t), now, ranges.get(t)) for t in names}}
         except Exception as exc:
             log.warning("plan_bars: Alpaca bars failed: %r", exc)
             why = f"Alpaca's bars request failed ({type(exc).__name__}). The chart keeps its last bars."
@@ -248,7 +278,10 @@ def alpaca_trades(feed: Any) -> Optional[TradesFetch]:
 def register(app: FastAPI, app_state: Any, source: Optional[PlanBars] = None) -> PlanBars:
     """Add ROUTE to `app` on the scanner's Alpaca feed (or `source`, for tests and the demo)."""
     feed = getattr(app_state, "feed", None)
-    plan = source or PlanBars(alpaca_bars(feed), alpaca_trades(feed))
+    # The open tape's first minute so far (scanner/open_tape.py), when the route set one up first.
+    tape = getattr(getattr(app, "state", None), "open_tape", None)
+    so_far = tape.so_far if tape is not None and callable(getattr(tape, "so_far", None)) else None
+    plan = source or PlanBars(alpaca_bars(feed), alpaca_trades(feed), so_far=so_far)
 
     # A plain def: FastAPI runs it in a worker thread, so an Alpaca request never blocks the event
     # loop that serves /ws/alerts and the open tape.

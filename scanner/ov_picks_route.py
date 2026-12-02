@@ -193,7 +193,8 @@ def register(app: FastAPI, app_state: Any,
         except Exception as exc:
             log.exception("ov_picks_route: serving the open tape failed")
             body = {"v": open_tape.VERSION, "seq": None, "now": None, "day": None, "tickers": [],
-                    "reference": None, "snapshot": None, "bars": {}, "poll_seconds": None,
+                    "reference": None, "snapshot": None, "bars": {}, "so_far": None, "so_far_error": None,
+                    "poll_seconds": None,
                     "state": {"code": open_tape.ERROR, "why": f"the open tape could not be read "
                               f"({type(exc).__name__}: {exc})", "error": None}}
         return JSONResponse(body, headers={"Cache-Control": "no-store"})

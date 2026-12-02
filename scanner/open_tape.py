@@ -15,6 +15,9 @@ Alpaca request, no websocket, no key in Edge Trader.
 What it keeps, under its own lock:
 - the day, the tickers in rank order and the reference (from the recorder's `start` line);
 - the newest ok `snapshot` line (t0, t1, ms, symbols, missing), as the recorder wrote it;
+- the newest ok `range` line: the first minute's high and low so far per pick, from its trade
+  prints (scanner/first_minute_range.py), as `so_far` {t0, t1, ms, from, symbols: {T: {o, h, l, c,
+  n, first, last, newest}}, missing}; a failed trades request shows in `so_far_error` only;
 - every 09:30 ET bar seen so far per ticker, in the order seen, each with the `t1` it was first
   seen (`seen`) and where it came from: `snapshot` (the snapshot's minute bar, when it is
   stamped 09:30 ET of the day) or `bars` (the recorder's 09:30 bars request). A version is kept
@@ -78,6 +81,8 @@ class OpenTape:
         self._poll_seconds: Optional[float] = None
         self._snapshot: Optional[dict] = None
         self._bars: dict[str, list[dict]] = {}
+        self._so_far: Optional[dict] = None
+        self._so_far_error: Optional[dict] = None
         self._stopped = ""
         self._error: Optional[dict] = None
 
@@ -116,6 +121,17 @@ class OpenTape:
             return False                # a line before any start: nothing to file it under
         if kind == "stop":
             self._stopped = str(rec.get("why") or "stopped")
+            return True
+        if kind == "range":
+            # The first minute so far (scanner/first_minute_range.py). Its own error field: a failed
+            # trades request is not a tape problem for the reads the 09:31 send uses.
+            if not rec.get("ok"):
+                self._so_far_error = {"t1": rec.get("t1"), "error": rec.get("error"), "status": rec.get("status")}
+                return True
+            self._so_far = {"t0": rec.get("t0"), "t1": rec.get("t1"), "ms": rec.get("ms"),
+                            "from": rec.get("from"), "symbols": copy.deepcopy(dict(rec.get("symbols") or {})),
+                            "missing": list(rec.get("missing") or [])}
+            self._so_far_error = None
             return True
         if kind not in ("snapshot", "bars"):
             return False
@@ -172,9 +188,19 @@ class OpenTape:
                 "state": self._state(now_et, current),
                 "snapshot": copy.deepcopy(self._snapshot) if current else None,
                 "bars": copy.deepcopy(self._bars) if current else {},
+                "so_far": copy.deepcopy(self._so_far) if current else None,
+                "so_far_error": copy.deepcopy(self._so_far_error) if current else None,
                 "poll_seconds": self._poll_seconds,
             }
         return body
+
+    def so_far(self, now: datetime) -> dict:
+        """{ticker: {o, h, l, c, n, first, last, newest}}: today's first minute so far from the
+        newest ok `range` line, or {} (scanner/plan_bars.py draws the forming 09:30 bar from it)."""
+        with self._lock:
+            if self._day != now.astimezone(_ET).date() or self._so_far is None:
+                return {}
+            return copy.deepcopy(self._so_far.get("symbols") or {})
 
     def _state(self, now_et: datetime, current: bool) -> dict:
         error = copy.deepcopy(self._error) if current else None
