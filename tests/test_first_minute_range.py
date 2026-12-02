@@ -179,3 +179,76 @@ def test_plan_bars_read_the_tapes_range_for_the_forming_minute():
                              mono=lambda: 1.0, so_far=lambda at: {"AAAA": {"o": 10.0, "h": 10.4, "l": 9.8, "c": 10.1}})
     body = got.read(["AAAA"])
     assert body["bars"]["AAAA"][-1]["high"] == 10.4 and body["bars"]["AAAA"][-1]["low"] == 9.8
+
+
+# ---- the picks route's forming minute comes from it ---------------------------------------------
+
+from scanner import ov_picks_live  # noqa: E402
+
+
+def _tape_with_range(tmp_path, book):
+    s, t = setup(tmp_path, f"{DAY} 09:30:40.0", book)
+    tape = open_tape.OpenTape(rec.FROM_ET, rec.UNTIL_ET, rec.BAR_ET)
+    tape.recorder_on()
+    s.recorder._tape = tape
+    s.step()
+    return tape, t
+
+
+def test_the_tape_gives_the_range_so_far_as_the_picks_forming_minute(tmp_path):
+    book = {"AAAA": [pr(0.1, 100.0, 1), pr(5.0, 100.6, 2), pr(9.0, 99.9, 3), pr(20.0, 100.2, 4)]}
+    tape, t = _tape_with_range(tmp_path, book)
+    got = tape.forming(D)
+    asked = t.calls[-1][0]
+    assert got == {"AAAA": {"open": 100.0, "high": 100.6, "low": 99.9, "close": 100.2, "as_of": asked}}
+    assert tape.forming(datetime(2026, 11, 6).date()) == {}           # another day: nothing
+
+
+def test_the_range_so_far_fills_the_cells_and_the_snapshots_whole_bar_takes_over_at_0931():
+    at = _et(f"{DAY} 09:30:41")
+    running = {"AAAA": {"open": 100.0, "high": 100.6, "low": 99.9, "close": 100.2, "as_of": at}}
+    snap = {}
+    forming = ov_picks_live.with_running_range(lambda day: running,
+                                               lambda day, tickers: {t: snap[t] for t in tickers if t in snap})
+    assert forming(D, ["AAAA", "BBBB"]) == running                    # the snapshot has no minute so far
+    # An older snapshot value never replaces the newer range.
+    snap["AAAA"] = {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "as_of": at - timedelta(seconds=5)}
+    assert forming(D, ["AAAA"])["AAAA"]["high"] == 100.6
+    # From 09:31:00 the snapshot's minute bar is the whole 09:30 bar: it wins.
+    whole = {"open": 100.0, "high": 100.9, "low": 99.8, "close": 100.5, "as_of": _et(f"{DAY} 09:31:00")}
+    snap["AAAA"] = whole
+    assert forming(D, ["AAAA"])["AAAA"] == whole
+    # A ticker the route does not ask for is left out.
+    assert forming(D, ["BBBB"]) == {}
+
+
+def test_a_failed_snapshot_keeps_the_range_and_a_failed_tape_keeps_the_snapshot():
+    at = _et(f"{DAY} 09:30:41")
+    running = {"AAAA": {"open": 100.0, "high": 100.6, "low": 99.9, "close": 100.2, "as_of": at}}
+
+    def boom(day, tickers):
+        raise RuntimeError("snapshot down")
+
+    assert ov_picks_live.with_running_range(lambda day: running, boom)(D, ["AAAA"]) == running
+    with pytest.raises(RuntimeError):                                 # nothing at all: the store logs it
+        ov_picks_live.with_running_range(lambda day: {}, boom)(D, ["AAAA"])
+
+    def bad_tape(day):
+        raise ValueError("tape")
+
+    snap = {"AAAA": {"open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "as_of": at}}
+    assert ov_picks_live.with_running_range(bad_tape, lambda d, t: snap)(D, ["AAAA"]) == snap
+    assert ov_picks_live.with_running_range(lambda day: running, None)(D, ["AAAA"]) == running
+
+
+def test_the_picks_row_shows_the_range_so_far_during_the_minute():
+    at = _et(f"{DAY} 09:30:41")
+    running = {"AAAA": {"open": 100.0, "high": 100.6, "low": 99.9, "close": 100.2, "as_of": at}}
+    store = ov_picks_live.FirstMinuteBars(lambda day, tickers: {}, clock=lambda: 0.0,
+                                          forming=ov_picks_live.with_running_range(lambda day: running,
+                                                                                   lambda d, t: {}))
+    look = store.get(D, ["AAAA"], _et(f"{DAY} 09:30:42"))
+    row = {"ticker": "AAAA", "levels": {}, "metrics": [{"live": {"kind": ov_picks_live.KIND_RANGE_ATR}}]}
+    ov_picks_live.fill([row], look)
+    assert row["first_minute"] == {"open": 100.0, "high": 100.6, "low": 99.9, "close": 100.2}
+    assert row["first_minute_as_of"] == "09:30:41"

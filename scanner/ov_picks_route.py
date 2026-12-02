@@ -163,6 +163,10 @@ def register(app: FastAPI, app_state: Any,
     if first_minute_fetch is None:
         first_minute_fetch = ov_picks_live.alpaca_fetch(feed)
         first_minute_so_far = first_minute_so_far or ov_picks_live.alpaca_forming(feed)
+        if first_minute_so_far is not None:
+            # The minute so far from the opening recorder's prints (scanner/first_minute_range.py),
+            # then the snapshot: no new request (Ash, 2026-12-02 15:28:41 UTC).
+            first_minute_so_far = ov_picks_live.with_running_range(tape.forming, first_minute_so_far)
     bars = ov_picks_live.FirstMinuteBars(first_minute_fetch, forming=first_minute_so_far)
     # Edge Trader's Opening plan charts, from Alpaca (scanner/plan_bars.py; Ash, 2026-11-23).
     app.state.plan_bars = plan_bars.register(app, app_state)

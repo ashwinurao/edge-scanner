@@ -202,6 +202,24 @@ class OpenTape:
                 return {}
             return copy.deepcopy(self._so_far.get("symbols") or {})
 
+    def forming(self, day: date) -> dict:
+        """{ticker: {open, high, low, close, as_of}}: `day`'s first minute so far, as the picks
+        route's forming minute (scanner/ov_picks_live.py with_running_range), or {}. `as_of` is
+        when the newest ok `range` request began: every print stamped before it was asked for."""
+        with self._lock:
+            if self._day != day or self._so_far is None:
+                return {}
+            as_of = _parse(self._so_far.get("t0"))
+            symbols = self._so_far.get("symbols") or {}
+        if as_of is None:
+            return {}
+        out = {}
+        for ticker, r in symbols.items():
+            if isinstance(r, Mapping) and all(isinstance(r.get(k), (int, float)) for k in ("o", "h", "l", "c")):
+                out[str(ticker)] = {"open": float(r["o"]), "high": float(r["h"]), "low": float(r["l"]),
+                                    "close": float(r["c"]), "as_of": as_of}
+        return out
+
     def _state(self, now_et: datetime, current: bool) -> dict:
         error = copy.deepcopy(self._error) if current else None
         if not self._on:

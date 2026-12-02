@@ -338,7 +338,11 @@ scanner shows the day's picks. It never writes that folder.
   measured open (2026-11-13) the snapshot had that bar at 09:31:00.1 to 00.7 ET and the bars
   request only at 09:31:01.4 to 06.5, so this is 2 to 5 seconds sooner. The snapshot's day bar
   can also fill them with the minute so far, but on 2026-11-13 it stayed the prior day's until
-  just after 09:31, so it showed nothing. From 09:31:03 ET the 09:30 bar replaces the
+  just after 09:31, so it showed nothing. So during the minute the cells (and each row's
+  `first_minute` with `first_minute_as_of`) take the opening recorder's high and low of every
+  print so far (`scanner/first_minute_range.py`, read from memory, no extra request; the owner's
+  go, 2026-12-02 15:28:41 UTC). Edge Trader's Opening plan reads those rows as "so far" and
+  sizes them on that range. From 09:31:03 ET the 09:30 bar replaces the
   snapshot's values and the mark goes: the route asks Alpaca once per day shown, for that day's
   ranked tickers, and keeps the answer (the owner's go, 2026-11-07). Until a ticker has its
   bar, the snapshot is asked for it at the same pace, never after 09:35 ET. Both are REST

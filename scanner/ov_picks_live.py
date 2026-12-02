@@ -32,6 +32,10 @@ most every LIVE_SECONDS while the window asks. This is REST polling, never a web
   showed nothing: the day bar stayed the prior day's until 09:31:00.65 ET for every symbol,
   and by then the latest trade was from 09:31. It stays because it costs no request and is
   checked against the day.
+- The opening recorder's running range, while the minute forms: the high and low of every
+  print so far, from Alpaca's trades request (scanner/first_minute_range.py, read from the
+  open tape's memory by with_running_range; Ash's go, 2026-12-02 15:28:41 UTC). This is
+  what fills the cells during the minute; the later of it and the snapshot wins.
 
 Both are marked not confirmed: the row says the time the values run to
 (`first_minute_as_of`; Edge Trader reads it as "not final", so its order buttons wait for
@@ -368,6 +372,44 @@ def alpaca_forming(feed: Any) -> Optional[Forming]:
             if c:
                 c.seen(items=len(snaps), data_ts=netlog.newest_trade(snaps))
         return so_far(snaps, day)
+
+    return forming
+
+
+def with_running_range(running: Callable[[date], Mapping[str, Mapping[str, Any]]],
+                       snapshot: Optional[Forming]) -> Forming:
+    """The minute so far from the open tape's running range first, then the snapshot's values.
+
+    `running` is OpenTape.forming: the high and low of every print of the minute so far, read by
+    the opening recorder from Alpaca's trades request (scanner/first_minute_range.py; Ash's go,
+    Edge Trader project thread "Rest opening entries before the bell", 2026-12-02 15:28:41 UTC).
+    It costs no request. The snapshot's day bar never gave the minute so far on a real morning
+    (the module docstring), so without this the cells stayed blank until 09:31:00. For each
+    ticker the values that run to the later time win, so from 09:31:00 the snapshot's whole
+    09:30 bar takes over, as before. A failed snapshot request still leaves the range."""
+    def forming(day: date, tickers: list[str]) -> dict[str, dict[str, Any]]:
+        try:
+            have = running(day) or {}
+        except Exception as exc:         # the tape is memory; a fault there never blanks the snapshot
+            log.warning("ov_picks_live: the first minute so far could not be read from the open tape: %s", exc)
+            have = {}
+        out = {t: dict(have[t]) for t in tickers if isinstance(have.get(t), Mapping)}
+        if snapshot is None:
+            return out
+        try:
+            got = snapshot(day, tickers) or {}
+        except Exception:
+            if out:
+                log.warning("ov_picks_live: the snapshot request failed; the cells keep the range so far",
+                            exc_info=True)
+                return out
+            raise
+        for t, v in got.items():
+            old = out.get(t)
+            at = v.get("as_of") if isinstance(v, Mapping) else None
+            if old is None or (isinstance(at, datetime) and at >= old["as_of"]):
+                out[t] = v
+        return out
 
     return forming
 
