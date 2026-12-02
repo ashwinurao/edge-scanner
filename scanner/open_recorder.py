@@ -36,8 +36,15 @@ What it asks:
   ticker's bar has been seen, at most until BARS_UNTIL_ET (09:31:30).
 - Once from BARS_AGAIN_ET (09:35:30) the same bars again: the settled reading, to see
   whether late prints changed them.
+- From RANGE_FROM_ET (09:30:00) to RANGE_UNTIL_ET (09:30:59) one trades request for the picks
+  (not SPY) every RANGE_SECONDS (1 s), every RANGE_FAST_SECONDS (0.5 s) from 09:30:55: the first
+  minute's real high and low so far (scanner/first_minute_range.py), because Alpaca's minute bars
+  leave out the minute that is still forming. Ash's go, Edge Trader project thread "Rest opening
+  entries before the bell", 2026-12-02 15:28:41 UTC. It stops when the 09:31 snapshot reads speed
+  up, so they never wait behind it.
 
-That is about 880 requests in seven minutes: two a second, five a second for four seconds.
+That is about 880 requests in seven minutes: two a second, five a second for four seconds, plus
+about 63 trades requests in the first minute.
 
 What it writes: one JSON line per request to data/open_recorder/YYYY-MM-DD.jsonl (the
 scanner's own data folder), with the wall time just before and just after the request
@@ -50,6 +57,10 @@ newest KEEP_DAYS files are kept. Line kinds:
             the PRIOR day's until about 09:31:00.65 ET, and the minute bar is the finished
             09:30 bar from about 09:31:00.1 ET (brief 15, scanner/open_tape.py).
 - bars:     the 09:30 ET bar of each ticker that has one, and the tickers still missing.
+- range:    the first minute so far per pick from its prints: open, high, low, close, the count of
+            prints that set them, the first and last of those prints and the newest print seen of
+            any kind (`newest`); `from` is where the trades request started, `new` how many prints
+            were new. The prints themselves are not written.
 - stop:     the recorder stopped early for the day, and why.
 
 A reading's age is `t1` minus the trade's own time. It is only as right as this machine's
@@ -84,7 +95,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-from scanner import ov_picks_day
+from scanner import first_minute_range, ov_picks_day
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +115,15 @@ BARS_FROM_ET = time(9, 31)
 BARS_UNTIL_ET = time(9, 31, 30)
 BAR_SECONDS = 1.0
 BARS_AGAIN_ET = time(9, 35, 30)
+# The first minute's range so far from Alpaca's trade prints (scanner/first_minute_range.py; Ash's
+# go, Edge Trader project thread "Rest opening entries before the bell", 2026-12-02 15:28:41 UTC).
+# Every RANGE_SECONDS from 09:30:00, every RANGE_FAST_SECONDS from RANGE_FAST_FROM_ET, and never from
+# FAST_FROM_ET on, so the 09:31 snapshot reads never wait behind a trades request. Start numbers.
+RANGE_FROM_ET = time(9, 30)
+RANGE_FAST_FROM_ET = time(9, 30, 55)
+RANGE_UNTIL_ET = FAST_FROM_ET
+RANGE_SECONDS = 1.0
+RANGE_FAST_SECONDS = 0.5
 ERROR_PAUSE_SECONDS = 5.0
 PICKS_RETRY_SECONDS = 5.0       # a late picks file is looked for this often
 IDLE_SECONDS = 20.0             # the longest sleep outside the window
@@ -132,6 +152,7 @@ Snapshots = Callable[[list[str]], Mapping[str, Any]]
 # (day, tickers) -> {ticker: {o, h, l, c, v, n, vw}} for the 09:30 ET bar; a ticker
 # without one is left out. Raises when the request fails.
 Bars = Callable[[date, list[str]], Mapping[str, Mapping[str, Any]]]
+Trades = first_minute_range.Trades
 
 
 @dataclass
@@ -144,6 +165,8 @@ class _Day:
     bars_seen: set[str] = field(default_factory=set)
     bars_next_at: Optional[datetime] = None
     bars_again: bool = False                    # the settled reading is done
+    range: Optional[first_minute_range.RunningRange] = None
+    range_next_at: Optional[datetime] = None
     readings: int = 0
     failed: int = 0
     summed: bool = False
@@ -156,12 +179,14 @@ class OpenRecorder:
                  out_dir: Path = OUT_DIR, feed_name: str = "",
                  clock: Optional[Callable[[], datetime]] = None,
                  monotonic: Callable[[], float] = _time.monotonic,
-                 load_contract: Optional[Callable[[], Any]] = None, tape: Any = None) -> None:
+                 load_contract: Optional[Callable[[], Any]] = None, tape: Any = None,
+                 trades: Optional[Trades] = None) -> None:
         self.picks_dir = Path(picks_dir)
         self.out_dir = Path(out_dir)
         self.feed_name = feed_name
         self._snapshots = snapshots
         self._bars = bars
+        self._trades = trades
         self._clock = clock or (lambda: datetime.now(_ET))
         self._monotonic = monotonic
         self._load_contract = load_contract or ov_picks_day._import_contract
@@ -199,6 +224,11 @@ class OpenRecorder:
             return FAILED
         if self._bars is not None and self._bars_due(state, now):
             self._read_bars(state, now)
+        # The time after the snapshot (and bars) reads: a trades request never starts from 09:30:59.
+        if self._trades is not None and not state.stopped:
+            after = self._clock().astimezone(_ET)
+            if self._range_due(state, after):
+                self._read_range(state, after)
         return RECORDED
 
     def wait(self) -> float:
@@ -274,6 +304,38 @@ class OpenRecorder:
             rec["settled"] = settled
             state.bars_seen |= set(rec["bars"])
             state.bars_again = state.bars_again or settled
+        self._write(state.day, rec)
+        self._note_stop(state)
+
+    def _range_due(self, state: _Day, now: datetime) -> bool:
+        if not _at(state.day, RANGE_FROM_ET) <= now < _at(state.day, RANGE_UNTIL_ET):
+            return False
+        return state.range_next_at is None or now >= state.range_next_at
+
+    def _read_range(self, state: _Day, now: datetime) -> None:
+        """One trades request for the picks (not the reference: SPY prints thousands a second and
+        no plan trades it) from the range's `since`, and a `range` line with every pick's range so far."""
+        if state.range is None:
+            state.range = first_minute_range.RunningRange(state.day, BAR_ET)
+        rr = state.range
+        every = RANGE_FAST_SECONDS if now >= _at(state.day, RANGE_FAST_FROM_ET) else RANGE_SECONDS
+        state.range_next_at = now + timedelta(seconds=every)
+        picks = [t for t in state.tickers or [] if t != REFERENCE]
+        since = rr.since()
+        began, paused = self._clock(), state.pause_until
+        rec, answer = self._timed("range", state, lambda: self._trades(picks, since))
+        rec["from"] = _iso(since)
+        if not rec["ok"]:
+            # A failed trades request waits on its own: the snapshot reads (which the 09:31 send
+            # needs) never pause for it. A rate-limit answer still stops the day (_timed).
+            state.pause_until = paused
+            state.range_next_at = now + timedelta(seconds=ERROR_PAUSE_SECONDS)
+        if rec["ok"]:
+            found = answer if isinstance(answer, Mapping) else {}
+            rec["new"] = sum(rr.add(t, found.get(t) or ()) for t in picks)
+            rr.asked(began)
+            rec["symbols"] = rr.view()
+            rec["missing"] = [t for t in picks if t not in rec["symbols"]]
         self._write(state.day, rec)
         self._note_stop(state)
 
@@ -496,7 +558,8 @@ def from_env(app_state: Any, clock: Optional[Callable[[], datetime]] = None,
         _off(tape, "the opening recorder is off (this scanner has no Alpaca market data feed)")
         return None
     return OpenRecorder(Path(folder), snapshots, alpaca_bars(feed), out_dir=out_dir,
-                        feed_name=_feed_name(), clock=clock, tape=tape)
+                        feed_name=_feed_name(), clock=clock, tape=tape,
+                        trades=first_minute_range.alpaca_trades(feed))
 
 
 def _off(tape: Any, why: str) -> None:

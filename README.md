@@ -338,7 +338,11 @@ scanner shows the day's picks. It never writes that folder.
   measured open (2026-11-13) the snapshot had that bar at 09:31:00.1 to 00.7 ET and the bars
   request only at 09:31:01.4 to 06.5, so this is 2 to 5 seconds sooner. The snapshot's day bar
   can also fill them with the minute so far, but on 2026-11-13 it stayed the prior day's until
-  just after 09:31, so it showed nothing. From 09:31:03 ET the 09:30 bar replaces the
+  just after 09:31, so it showed nothing. So during the minute the cells (and each row's
+  `first_minute` with `first_minute_as_of`) take the opening recorder's high and low of every
+  print so far (`scanner/first_minute_range.py`, read from memory, no extra request; the owner's
+  go, 2026-12-02 15:28:41 UTC). Edge Trader's Opening plan reads those rows as "so far" and
+  sizes them on that range. From 09:31:03 ET the 09:30 bar replaces the
   snapshot's values and the mark goes: the route asks Alpaca once per day shown, for that day's
   ranked tickers, and keeps the answer (the owner's go, 2026-11-07). Until a ticker has its
   bar, the snapshot is asked for it at the same pace, never after 09:35 ET. Both are REST
@@ -357,14 +361,22 @@ scanner shows the day's picks. It never writes that folder.
   scanner saves what Alpaca answers for the day's top picks and SPY: a snapshot every half
   second (every 0.2 s from 09:30:59 to 09:31:03, when the 09:30 bar becomes final and Edge
   Trader's armed plan sends on it; the owner's go "do all 5", 2026-11-19), the 09:30 ET bars each second from 09:31:00 until every ticker has one (at most until
-  09:31:30), and the same bars once more from 09:35:30. Each request is one line in
+  09:31:30), and the same bars once more from 09:35:30. From 09:30:00 to 09:30:59 it also asks for
+  the top picks' trade prints (not SPY's) each second, every half second from 09:30:55, and keeps the
+  first minute's real high and low so far (`scanner/first_minute_range.py`; Ash's go 2026-12-02 15:28:41
+  UTC in Edge Trader's project thread "Rest opening entries before the bell"). Alpaca's minute bars
+  leave out the minute that is still forming, so this is the only way to know the range while it
+  forms. Only prints that set a bar's high and low count (no odd lots, out-of-sequence or form T
+  prints). Each request starts 2 s before the last good one began, so it stays small. These requests
+  stop at 09:30:59 so the 09:31 snapshot reads never wait behind them, and a failed one waits 5 s on
+  its own without pausing the snapshots. Each request is one line in
   `data/open_recorder/YYYY-MM-DD.jsonl` with the time just before and after it, how long it
   took and what came back, so the age of the data at the open, how the first minute's range
   forms and when its bar first appears can be measured. A day is about 2 MB, and the newest 90
   days are kept. It only
   reads: it changes nothing the scanner scans or shows, places no orders and never opens a
   websocket (about 880 REST requests a day through the scanner's own data client, two a second,
-  five a second for those four seconds). A failed request is written down and the next one waits 5 seconds; a rate-limit
+  five a second for those four seconds, plus about 63 trades requests in the first minute). A failed request is written down and the next one waits 5 seconds; a rate-limit
   answer stops it until the next day. It runs in its own thread, so a slow answer holds up
   nothing else. `OPEN_RECORDER=0` in `.env` turns it off. The code is in
   `scanner/open_recorder.py`.
@@ -372,7 +384,9 @@ scanner shows the day's picks. It never writes that folder.
   charts over to alpaca ... update every 2 secs"). `GET /api/v2/ov-picks/plan-bars?tickers=AAA,BBB` serves
   today's 1-minute Alpaca bars from 08:30 to 11:00 ET for up to 8 names (`bars`, each with `t`, its
   minute's start in seconds since 1970 UTC), the forming minute marked `forming` (Alpaca's own bar for
-  it widened by the latest trade, or the latest trade alone), `at` (when they were read), `age_s` and
+  it widened by the latest trade, or the latest trade alone; Alpaca's bars leave out the forming
+  minute, checked live 2026-12-02, so while 09:30 forms the bar starts from the open tape's range so
+  far instead), `at` (when they were read), `age_s` and
   `error`. Edge Trader's A1 Opening plan screen asks it every 2 s instead of Schwab's price history.
   Only when asked, REST only on the scanner's own Alpaca data client: one multi-symbol bars request and
   one snapshot request per read, cached 2 s from 08:30 to 11:01 ET and 60 s outside. While a read runs,
@@ -387,6 +401,8 @@ scanner shows the day's picks. It never writes that folder.
   bar once it is the 09:30 bar, and the bars request's, each with `seen`, the `t1` it was first
   seen, and a new entry only when it changed), the recorder's `state` (`recording`, `waiting`,
   `outside` its window, `stopped` for the day, or `off`, with `why` and the last failed request),
+  the first minute so far from the trade prints (`so_far`: `t0`, `t1`, `ms`, `from` and per pick
+  `o h l c n first last newest`; a failed trades request shows in `so_far_error` only),
   `seq` (rises with each change), `now` and `poll_seconds`. It answers with
   `Cache-Control: no-store`, makes no Alpaca request and reads no file, so Edge Trader may ask it
   several times a second. Yesterday's tape is never served. The recorder's requests and file do
