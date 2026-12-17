@@ -403,7 +403,8 @@ scanner shows the day's picks. It never writes that folder.
   `outside` its window, `stopped` for the day, or `off`, with `why` and the last failed request),
   the first minute so far from the trade prints (`so_far`: `t0`, `t1`, `ms`, `from` and per pick
   `o h l c n first last newest`; a failed trades request shows in `so_far_error` only),
-  `seq` (rises with each change), `now` and `poll_seconds`. It answers with
+  `seq` (rises with each change), `now` and `poll_seconds`, and `extra`: the plan names below
+  (empty most days). It answers with
   `Cache-Control: no-store`, makes no Alpaca request and reads no file, so Edge Trader may ask it
   several times a second. Yesterday's tape is never served. The recorder's requests and file do
   not change, and a tape that fails changes nothing the recorder asks or writes. On 2026-11-13 the
@@ -413,6 +414,17 @@ scanner shows the day's picks. It never writes that folder.
   says no; a change would show as a second `snapshot` entry). Each request writes one `route` line
   to the netlog (about 190 bytes; at 4 a second from 09:25 to 09:36 ET about 0.5 MB a day). The
   code is in `scanner/open_tape.py`.
+- **Plan names** (Ash, 2026-12-17, for Edge Trader's Opening plan). Edge Trader lets him swap one of
+  the four top picks for another name of the ranked list between 09:25 and 09:30 ET.
+  `POST /api/v2/ov-picks/plan-names` with `{"day": "YYYY-MM-DD", "names": ["XXXX"]}` (the whole
+  list, at most 4, JSON like every POST here) hands those names to the opening recorder. It reads
+  them in the same snapshot, bars and trades requests as the top picks (a longer ticker list, no new
+  request) and the open tape serves them as `extra`, never as a pick of the module's list. A name
+  not already recorded is refused from 09:30:00 ET (409), so each has its whole first minute; taking
+  one off is always allowed. The list is kept in `data/open_recorder/YYYY-MM-DD.names.json` and a
+  `names` line is written to the day's file. With the recorder off the route answers 503. Not
+  confirmed: a day with names recorded on live Alpaca data (first open after the deploy). The code
+  is in `scanner/open_recorder.py` (`set_names`) and `scanner/ov_picks_route.py`.
 - Without `OV_PICKS_DIR` (when the scanner starts) none of this runs, and the window says so.
   `python scripts/ov_picks_demo.py --sample frozen` shows the window on a sample day, on
   127.0.0.1:7787, without keys or market data (`--sample preview --at "2026-11-05 09:14:30"` for
