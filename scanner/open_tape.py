@@ -77,6 +77,7 @@ class OpenTape:
     def _clear(self, day: Optional[date]) -> None:
         self._day = day
         self._tickers: list[str] = []
+        self._extra: list[str] = []         # plan names (Edge Trader's override), not top picks
         self._reference: Optional[str] = None
         self._poll_seconds: Optional[float] = None
         self._snapshot: Optional[dict] = None
@@ -119,6 +120,9 @@ class OpenTape:
             return True
         if self._day is None:
             return False                # a line before any start: nothing to file it under
+        if kind == "names":
+            self._extra = [str(t) for t in rec.get("extra") or []]
+            return True
         if kind == "stop":
             self._stopped = str(rec.get("why") or "stopped")
             return True
@@ -184,6 +188,9 @@ class OpenTape:
                 "v": VERSION, "seq": self._seq, "now": _iso(now),
                 "day": today.isoformat() if current else None,
                 "tickers": list(self._tickers) if current else [],
+                # Names Edge Trader's Opening plan swapped in for a top pick (open_recorder.set_names):
+                # recorded like the tickers, but never a pick of the module's list.
+                "extra": list(self._extra) if current else [],
                 "reference": self._reference if current else None,
                 "state": self._state(now_et, current),
                 "snapshot": copy.deepcopy(self._snapshot) if current else None,

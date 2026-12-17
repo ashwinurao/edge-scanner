@@ -43,6 +43,17 @@ What it asks:
   entries before the bell", 2026-12-02 15:28:41 UTC. It stops when the 09:31 snapshot reads speed
   up, so they never wait behind it.
 
+Plan names (Ash, Edge Trader project thread "Swap Opening plan picks and cancel orders",
+2026-12-17 13:14:57 UTC: "actually B, armed plan should take that pick"): Edge Trader's Opening plan
+lets him swap one top pick for another name of the ranked list between 09:25 and 09:30 ET. Edge
+Trader tells the recorder with POST /api/v2/ov-picks/plan-names, and `set_names` keeps up to
+NAMES_MAX such names for the day. They are read with the top picks in every snapshot, bars and
+trades request (the same requests, a longer ticker list: no new request) and written as a `names`
+line, so the open tape serves them as `extra`. A name is accepted only before RANGE_FROM_ET
+(09:30:00), so every extra has its whole first minute from the first trades request; a name taken
+off is dropped at once. The list is kept in `<day>.names.json` beside the day's file, so a restart
+inside the window keeps it. Nothing else changes: the top picks, SPY and every time stay as they were.
+
 That is about 880 requests in seven minutes: two a second, five a second for four seconds, plus
 about 63 trades requests in the first minute.
 
@@ -61,6 +72,7 @@ newest KEEP_DAYS files are kept. Line kinds:
             prints that set them, the first and last of those prints and the newest print seen of
             any kind (`newest`); `from` is where the trades request started, `new` how many prints
             were new. The prints themselves are not written.
+- names:    the plan names added to the top picks (`extra`), each time they change.
 - stop:     the recorder stopped early for the day, and why.
 
 A reading's age is `t1` minus the trade's own time. It is only as right as this machine's
@@ -130,6 +142,9 @@ IDLE_SECONDS = 20.0             # the longest sleep outside the window
 MIN_SLEEP_SECONDS = 0.05        # between two requests, however slow the last one was
 REFERENCE = "SPY"
 MAX_PICKS = 8                   # the module marks at most four as top; a bound all the same
+NAMES_MAX = 4                   # plan names (Edge Trader's override): one per top pick at most
+NAME_RE = re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")
+NAMES_FILE = re.compile(r"\d{4}-\d{2}-\d{2}\.names\.json")
 KEEP_DAYS = 90
 RATE_LIMITED = "rate_limited"
 
@@ -192,6 +207,10 @@ class OpenRecorder:
         self._load_contract = load_contract or ov_picks_day._import_contract
         self._tape = tape               # scanner/open_tape.py's OpenTape, or None
         self._state: Optional[_Day] = None
+        self._names_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._extra: list[str] = []             # plan names for `_extra_day`
+        self._extra_day: Optional[date] = None
         self._stop = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -268,13 +287,99 @@ class OpenRecorder:
             "from_et": FROM_ET.isoformat(), "until_et": UNTIL_ET.isoformat(),
         })
         self._prune()
-        log.info("opening recorder: recording %s until %s ET in %s", ", ".join(state.tickers or []),
+        if self.names(state.day):
+            self._write_names(state.day)        # the tape's start line cleared them
+        log.info("opening recorder: recording %s until %s ET in %s", ", ".join(self._tickers(state)),
                  UNTIL_ET.isoformat(), self._path(state.day))
+
+    # ── plan names (Edge Trader's override of a pick, 09:25 to 09:30 ET) ──
+
+    def _tickers(self, state: _Day) -> list[str]:
+        """The day's top picks, then the plan names, then the reference."""
+        base = list(state.tickers or [])
+        extra = self.names(state.day)
+        if not extra:
+            return base
+        head = [t for t in base if t != REFERENCE]
+        return head + [t for t in extra if t not in head] + [t for t in base if t == REFERENCE]
+
+    def _names_path(self, day: date) -> Path:
+        return self.out_dir / f"{day.isoformat()}.names.json"
+
+    def _sync_names(self, day: date) -> None:
+        """Under _names_lock: the names of `day` (from their file after a restart)."""
+        if self._extra_day == day:
+            return
+        self._extra_day, self._extra = day, []
+        try:
+            got = json.loads(self._names_path(day).read_text(encoding="utf-8"))
+            self._extra = [t for t in got if isinstance(t, str) and NAME_RE.fullmatch(t)][:NAMES_MAX]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def names(self, day: date) -> list[str]:
+        """The plan names for `day`, in the order Edge Trader sent them."""
+        with self._names_lock:
+            self._sync_names(day)
+            return list(self._extra)
+
+    def set_names(self, day: date, names: Any) -> dict:
+        """Take the plan names for `day`: the whole list, replacing the last. {"ok": True, "names": [...]}
+        or {"ok": False, "error": words}. A name already among the top picks, or SPY, is left out (it is
+        recorded anyway). A name that is new is refused from RANGE_FROM_ET on, so it never has a
+        first minute only in part; taking names off is always allowed."""
+        now = self._clock().astimezone(_ET)
+        if day != now.date():
+            return {"ok": False, "error": f"The recorder takes names for today ({now.date()}), not {day}."}
+        if not isinstance(names, (list, tuple)):
+            return {"ok": False, "error": "names must be a list."}
+        clean: list[str] = []
+        for n in names:
+            t = str(n).strip().upper()
+            if not NAME_RE.fullmatch(t):
+                return {"ok": False, "error": f"{str(n)[:20]!r} is not a ticker."}
+            if t not in clean:
+                clean.append(t)
+        try:
+            tops = set(self._top_picks(day))
+        except Exception:
+            tops = set()
+        clean = [t for t in clean if t != REFERENCE and t not in tops]
+        if len(clean) > NAMES_MAX:
+            return {"ok": False, "error": f"At most {NAMES_MAX} plan names."}
+        with self._names_lock:
+            self._sync_names(day)
+            added = [t for t in clean if t not in self._extra]
+            if added and now >= _at(day, RANGE_FROM_ET):
+                return {"ok": False, "error": f"Names are taken until {RANGE_FROM_ET:%H:%M:%S} ET, so each has its "
+                                              "whole first minute. Too late for " + ", ".join(added) + "."}
+            if clean == self._extra:
+                return {"ok": True, "names": list(clean), "changed": False}
+            self._extra = clean
+            try:
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self._names_path(day).with_suffix(".tmp")
+                tmp.write_text(json.dumps(clean), encoding="utf-8")
+                tmp.replace(self._names_path(day))
+            except OSError:
+                log.exception("opening recorder: the plan names could not be saved; they stay in memory")
+        self._write_names(day)
+        log.info("opening recorder: plan names for %s: %s", day.isoformat(), ", ".join(clean) or "none")
+        return {"ok": True, "names": list(clean), "changed": True}
+
+    def _write_names(self, day: date) -> None:
+        """A `names` line (the tape's `extra`), only once the day has started: the start line clears the
+        tape, so _begin writes it again."""
+        state = self._state
+        if state is None or state.day != day or state.tickers is None:
+            return
+        self._write(day, {"v": VERSION, "kind": "names", "t": _iso(self._clock()), "day": day.isoformat(),
+                          "extra": self.names(day)})
 
     # ── the two requests ──
 
     def _read_snapshots(self, state: _Day) -> bool:
-        tickers = list(state.tickers or [])
+        tickers = self._tickers(state)
         rec, answer = self._timed("snapshot", state, lambda: self._snapshots(tickers))
         if rec["ok"]:
             found = answer if isinstance(answer, Mapping) else {}
@@ -289,11 +394,11 @@ class OpenRecorder:
             return not state.bars_again
         if not _at(state.day, BARS_FROM_ET) <= now < _at(state.day, BARS_UNTIL_ET):
             return False
-        waiting = any(t not in state.bars_seen for t in state.tickers or [])
+        waiting = any(t not in state.bars_seen for t in self._tickers(state))
         return waiting and (state.bars_next_at is None or now >= state.bars_next_at)
 
     def _read_bars(self, state: _Day, now: datetime) -> None:
-        tickers = list(state.tickers or [])
+        tickers = self._tickers(state)
         settled = now >= _at(state.day, BARS_AGAIN_ET)
         state.bars_next_at = now + timedelta(seconds=BAR_SECONDS)
         rec, answer = self._timed("bars", state, lambda: self._bars(state.day, tickers))
@@ -320,7 +425,7 @@ class OpenRecorder:
         rr = state.range
         every = RANGE_FAST_SECONDS if now >= _at(state.day, RANGE_FAST_FROM_ET) else RANGE_SECONDS
         state.range_next_at = now + timedelta(seconds=every)
-        picks = [t for t in state.tickers or [] if t != REFERENCE]
+        picks = [t for t in self._tickers(state) if t != REFERENCE]
         since = rr.since()
         began, paused = self._clock(), state.pause_until
         rec, answer = self._timed("range", state, lambda: self._trades(picks, since))
@@ -381,13 +486,16 @@ class OpenRecorder:
             except Exception:
                 pass    # OpenTape.publish never raises; a stand-in that does must not stop the line
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._path(day), "a", encoding="utf-8") as fh:
+        with self._write_lock, open(self._path(day), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
     def _prune(self) -> None:
         """Keep the newest KEEP_DAYS day files. Anything else in the folder is left alone."""
         files = sorted(p for p in self.out_dir.iterdir() if p.is_file() and _FILE_NAME.fullmatch(p.name))
         for old in files[:-KEEP_DAYS]:
+            old.unlink(missing_ok=True)
+        names = sorted(p for p in self.out_dir.iterdir() if p.is_file() and NAMES_FILE.fullmatch(p.name))
+        for old in names[:-KEEP_DAYS]:
             old.unlink(missing_ok=True)
 
     def _sum_up(self) -> None:

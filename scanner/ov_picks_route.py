@@ -82,6 +82,10 @@ Its answer has every key in DAYS_FIELDS, with the same set_up and reason_code me
 GET /api/v2/ov-picks/plan-bars serves today's 1-minute Alpaca bars from 08:30 to 11:00 ET, and the
 forming minute, for Edge Trader's Opening plan charts (scanner/plan_bars.py), cached 2 s.
 
+POST /api/v2/ov-picks/plan-names takes the plan names Edge Trader's Opening plan swapped in for a top
+pick (the list, before 09:30:00 ET) and hands them to the opening recorder; the open tape then serves
+them as `extra`.
+
 GET /api/v2/ov-picks/open-tape serves the open tape (scanner/open_tape.py, brief 15 of the
 OV entries build): what the opening recorder (scanner/open_recorder.py) last read from Alpaca
 for the day's top picks, from memory, for Edge Trader's armed plan. It makes no request and
@@ -103,7 +107,7 @@ from pathlib import Path
 from typing import Any, Callable, Container, Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Query
+from fastapi import Body, FastAPI, Query
 from fastapi.responses import JSONResponse
 
 from scanner import open_recorder, open_tape, ov_picks_live, past_day, plan_bars
@@ -114,6 +118,7 @@ log = logging.getLogger(__name__)
 ROUTE = "/api/v2/ov-picks"
 DAYS_ROUTE = "/api/v2/ov-picks/days"
 TAPE_ROUTE = "/api/v2/ov-picks/open-tape"
+NAMES_ROUTE = "/api/v2/ov-picks/plan-names"
 ENV_VAR = "OV_PICKS_DIR"
 
 NOT_SET_UP = "NOT_SET_UP"
@@ -196,12 +201,31 @@ def register(app: FastAPI, app_state: Any,
             body = tape.view(at)
         except Exception as exc:
             log.exception("ov_picks_route: serving the open tape failed")
-            body = {"v": open_tape.VERSION, "seq": None, "now": None, "day": None, "tickers": [],
+            body = {"v": open_tape.VERSION, "seq": None, "now": None, "day": None, "tickers": [], "extra": [],
                     "reference": None, "snapshot": None, "bars": {}, "so_far": None, "so_far_error": None,
                     "poll_seconds": None,
                     "state": {"code": open_tape.ERROR, "why": f"the open tape could not be read "
                               f"({type(exc).__name__}: {exc})", "error": None}}
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    # Edge Trader's Opening plan swaps one top pick for another ranked name between 09:25 and 09:30
+    # ET (Ash, Edge Trader project thread "Swap Opening plan picks and cancel orders", 2026-12-17
+    # 13:14:57 UTC: "actually B, armed plan should take that pick"). The body {"day", "names"} is the
+    # whole list, replacing the last; the recorder reads those names with its top picks
+    # (scanner/open_recorder.py set_names). It starts no request of its own and takes no name from
+    # 09:30:00 ET on. 503 when the recorder is off, so Edge Trader never thinks a name is recorded.
+    @app.post(NAMES_ROUTE)
+    def ov_picks_plan_names(body: dict = Body(default={})) -> JSONResponse:
+        recorder = getattr(app.state, "open_recorder", None)
+        if recorder is None:
+            return JSONResponse({"ok": False, "error": "The opening recorder is off, so it records no extra name."},
+                                status_code=503)
+        try:
+            day = date.fromisoformat(str(body.get("day") or ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "day must be YYYY-MM-DD."}, status_code=400)
+        got = recorder.set_names(day, body.get("names"))
+        return JSONResponse(got, status_code=200 if got.get("ok") else 409)
 
     @app.get(DAYS_ROUTE)
     def ov_picks_days() -> JSONResponse:
